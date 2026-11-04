@@ -6,6 +6,7 @@ import pytest
 from genetools.diagnostics.profiles import (
     _finite_diff,
     _compute_fsa_profiles,
+    _rescaling,
     Profiles,
 )
 
@@ -412,3 +413,123 @@ class TestCacheAcceptsTheProfiles:
         bad = np.ones(self.NX, dtype=complex)
         with pytest.raises(Exception):
             self._write(tmp_path, {"T": bad, "n": bad, "u": bad})
+
+
+# ---------------------------------------------------------------------------
+# The radial axis of a global run, and the rescaling factor
+# ---------------------------------------------------------------------------
+
+class TestRescaling:
+    """
+    `_rescaling` is `profile.pro:32` -- ``rsc = par.rhostar * par.minor_r``.
+
+    The product is ``rho_ref / L_ref``: GENE's ``rhostar`` is ``rho_ref / a``
+    and ``minor_r`` is ``a / L_ref``.
+    """
+
+    def test_the_namelist_value_wins(self):
+        params = {"geometry": {"rhostar": 0.002, "minor_r": 0.3},
+                  "units": {"rho_starref": 0.01}}
+        assert _rescaling(params) == (0.002, 0.3)
+
+    def test_the_fallback_converts_to_genes_definition(self):
+        """
+        ``rho_starref`` is rho_ref/L_ref; GENE's rhostar is rho_ref/a. Using
+        the first as the second made ``rhostar*minor_r`` short by ``minor_r``
+        and shrank the perturbation silently.
+        """
+        params = {"geometry": {"minor_r": 0.25},
+                  "units": {"rho_starref": 0.004}}
+        with pytest.warns(RuntimeWarning, match="no rhostar"):
+            rhostar, minor_r = _rescaling(params)
+        assert rhostar == pytest.approx(0.016)
+        assert rhostar * minor_r == pytest.approx(0.004)   # rho_ref / L_ref
+
+    def test_nothing_to_derive_from_raises(self):
+        with pytest.raises(ValueError, match="no rhostar"):
+            _rescaling({"geometry": {}, "units": {}})
+
+    def test_a_zero_rescaling_warns(self):
+        """`profile.pro:38` prints the same warning."""
+        with pytest.warns(RuntimeWarning, match="rescaled to nothing"):
+            _rescaling({"geometry": {"rhostar": 0.0, "minor_r": 1.0}})
+
+
+class TestGlobalRadialAxis:
+    """
+    A global profile lives on x/a, as `profile.pro:31` builds it::
+
+        xaxis = par.x0 + (-series.lx/2. + xind*series.dx) * par.rhostar
+
+    ``coords["x"]`` is the same grid in rho_ref -- 230..270 where x/a is
+    0.46..0.54 -- so using it drew every global profile on an axis 1/rhostar
+    too wide under an ``x/a`` label, and made the gradient spacing that much
+    too large: every computed gradient came out a factor ``rhostar`` (500 on a
+    typical run) below the background gradients it is plotted against.
+    """
+
+    RHOSTAR, MINOR_R, NX = 0.002, 1.0, 9
+
+    def _coords(self):
+        x_o_a = np.linspace(0.46, 0.54, self.NX)
+        return {"x_o_a": x_o_a, "x": x_o_a / self.RHOSTAR}
+
+    def _params(self):
+        return {"general": {"x_local": False},
+                "species": [{"name": "ions", "temp": 1.0, "dens": 1.0}],
+                "geometry": {"rhostar": self.RHOSTAR, "minor_r": self.MINOR_R},
+                "units": {"Tref": 1.0, "nref": 1.0}}
+
+    def _raw(self, profile):
+        return {"time": np.array([0.0]),
+                "ions_T": profile[np.newaxis, :],
+                "ions_n": profile[np.newaxis, :],
+                "ions_u": np.zeros((1, self.NX))}
+
+    def _eq(self, x_o_a):
+        one = np.ones_like(x_o_a)
+        return {"ions": {"T": one.copy(), "n": one.copy(),
+                         "omt": one * 6.0, "omn": one * 2.0}}
+
+    def test_the_gradient_is_taken_on_x_over_a(self):
+        """
+        An exponential background with a known scale length must give it back.
+
+        ``T = exp(-k x/a)`` has ``-d ln T / d(x/a) = k``; divided by minor_r
+        that is what `_compute_gradient` must return.
+        """
+        coords = self._coords()
+        x_o_a = coords["x_o_a"]
+        k = 6.0
+        eq = self._eq(x_o_a)
+        eq["ions"]["T"] = np.exp(-k * x_o_a)
+        eq["ions"]["n"] = np.exp(-k * x_o_a)
+        raw = self._raw(np.zeros(self.NX))       # no fluctuation: background only
+        Profiles(None)._augment_with_totals(raw, coords, self._params(), eq)
+        interior = slice(1, -1)                  # central differences only
+        np.testing.assert_allclose(raw["ions_omt"][0][interior],
+                                   k / self.MINOR_R, rtol=2e-3)
+
+    def test_using_the_rho_ref_axis_would_be_rhostar_times_too_small(self):
+        """Guards the guard: states the size of the bug that was there."""
+        coords = self._coords()
+        x_o_a = coords["x_o_a"]
+        k, eq = 6.0, self._eq(x_o_a)
+        eq["ions"]["T"] = eq["ions"]["n"] = np.exp(-k * x_o_a)
+        raw = self._raw(np.zeros(self.NX))
+        Profiles(None)._augment_with_totals(raw, coords, self._params(), eq)
+        good = float(np.mean(raw["ions_omt"][0][1:-1]))
+
+        wrong_coords = {"x_o_a": coords["x"], "x": coords["x"]}
+        raw2 = self._raw(np.zeros(self.NX))
+        Profiles(None)._augment_with_totals(raw2, wrong_coords,
+                                            self._params(), eq)
+        wrong = float(np.mean(raw2["ions_omt"][0][1:-1]))
+        assert wrong / good == pytest.approx(self.RHOSTAR, rel=1e-6)
+
+    def test_a_missing_x_over_a_raises(self):
+        coords = {"x": self._coords()["x"]}
+        raw = self._raw(np.zeros(self.NX))
+        with pytest.raises(ValueError, match="x/a is missing"):
+            Profiles(None)._augment_with_totals(
+                raw, coords, self._params(), self._eq(self._coords()["x_o_a"]))

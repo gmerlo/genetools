@@ -137,6 +137,51 @@ def unit_label(units: dict, var: str, si: bool) -> str:
 # Finite-difference derivative (matches MATLAB computeDerivative(F, 2, 1))
 # ---------------------------------------------------------------------------
 
+def _rescaling(params: dict) -> tuple:
+    """
+    ``(rhostar, minor_r)`` — the pair that rescales a fluctuation.
+
+    Their product is ``profile.pro:32``'s ``rsc = par.rhostar * par.minor_r``,
+    and it is ``rho_ref / L_ref``: GENE's ``rhostar`` is ``rho_ref / a`` and
+    ``minor_r`` is ``a / L_ref``.
+
+    The IDL takes ``par.rhostar`` and nothing else. This used to fall back to
+    ``units['rho_starref']``, which is ``rho_ref / L_ref`` — already divided by
+    the wrong length — so ``rhostar * minor_r`` came out a factor ``minor_r``
+    too small and the perturbation was silently shrunk on exactly those runs
+    whose namelist was incomplete. The fallback now converts, and says so; with
+    nothing to convert it raises rather than inventing a number.
+    """
+    geom_p = params.get("geometry", {}) or {}
+    units = params.get("units", {}) or {}
+    minor_r = float(geom_p.get("minor_r", 1.0) or 1.0)
+
+    if geom_p.get("rhostar") is not None:
+        rhostar = float(geom_p["rhostar"])
+    else:
+        rho_star_L = units.get("rho_starref")
+        if rho_star_L is None:
+            raise ValueError(
+                "no rhostar: &geometry carries none and &units has no "
+                "reference values to derive one from. The profile "
+                "perturbation is scaled by rhostar*minor_r, which cannot be "
+                "guessed — a wrong one rescales every profile silently.")
+        rhostar = float(rho_star_L) / minor_r
+        warnings.warn(
+            "profiles: &geometry has no rhostar, so rho_ref/L_ref from &units "
+            "is used, divided by minor_r. GENE's rhostar is rho_ref/a, and the "
+            "two differ by exactly that factor.",
+            RuntimeWarning, stacklevel=3)
+
+    if rhostar * minor_r == 0.0:
+        warnings.warn(
+            "profiles: rhostar*minor_r is zero, so the fluctuation is rescaled "
+            "to nothing and every profile will equal its background exactly "
+            "(profile.pro:38 warns about the same thing).",
+            RuntimeWarning, stacklevel=3)
+    return rhostar, minor_r
+
+
 def _finite_diff(f: np.ndarray) -> np.ndarray:
     """
     2nd-order central finite difference derivative.
@@ -493,24 +538,42 @@ class Profiles(RunDiagnostic):
         time = np.asarray(raw.get("time", []))
         try:
             self._augment_with_totals(raw, coords, params, equilibrium_profiles)
-        except Exception:
-            pass  # global run without equilibrium profiles -> fluctuations only
+        except Exception as exc:
+            # Usually a global run with no equilibrium profiles, which legitimately
+            # leaves the fluctuations alone. It is still a dataset missing half of
+            # what the docstring promises, so it says so rather than passing: the
+            # same clause also catches a bad rhostar or a missing x/a axis.
+            warnings.warn(
+                f"profiles: no background-inclusive totals or gradients in this "
+                f"dataset ({type(exc).__name__}: {exc}). The fluctuations are "
+                "unaffected.", RuntimeWarning, stacklevel=2)
         data_vars, used = _xr.stacked_vars(
             raw, species, lambda var: ("time", "x"), coord_keys=("time",))
-        x = np.asarray(coords.get("x", []))
+        # The radial axis the rest of the package uses: rho_ref for a flux tube,
+        # x/a for a global run -- the grid its gradients were taken on.
+        x_key = "x" if params["general"].get("x_local", True) else "x_o_a"
+        x = np.asarray(coords.get(x_key, []))
         if x.size == 0:
-            x = np.asarray(coords.get("x_o_a", []))
+            x = np.asarray(coords.get("x", []))
         candidates = {"time": time, "x": x}
         return _xr.make_dataset(data_vars, candidates, species=used, params=params)
 
     def _augment_with_totals(self, raw, coords, params, equilibrium_profiles):
         """Add background-inclusive totals and gradients to *raw* in place."""
         x_local = params["general"].get("x_local", True)
-        units = params.get("units", {})
-        geom_p = params.get("geometry", {})
-        rhostar = geom_p.get("rhostar", units.get("rho_starref", 1.0 / 500))
-        minor_r = geom_p.get("minor_r", 1.0)
-        x = np.asarray(coords["x"])
+        rhostar, minor_r = _rescaling(params)
+        # The same axis the plot uses: rho_ref for a flux tube, x/a for a
+        # global run (profile.pro:31). Taking `x` for both made every global
+        # gradient in the dataset a factor rhostar too small.
+        # `np.asarray(None)` is a 0-d nan, not an empty array, so the missing
+        # axis is turned into one explicitly rather than sliding past the guard.
+        axis = coords.get("x" if x_local else "x_o_a")
+        x = np.asarray([] if axis is None else axis, dtype=float)
+        if x.size == 0:
+            raise ValueError(
+                "the radial axis x/a is missing from the coordinates; a "
+                "global profile gradient cannot be taken with the spacing of "
+                "x/rho_ref.")
         if x_local:
             dx_n = (x[1] - x[0]) * rhostar * minor_r if len(x) > 1 else 1.0
         else:
@@ -563,12 +626,11 @@ class Profiles(RunDiagnostic):
         x_local = params["general"].get("x_local", True)
         species = params["species"]
         units = params.get("units", {})
-        geom_p = params.get("geometry", {})
 
-        # Resolve rhostar
-        rhostar = geom_p.get("rhostar",
-                             units.get("rho_starref", 1.0 / 500))
-        minor_r = geom_p.get("minor_r", 1.0)
+        # Only the analytic local background is built from rhostar; a global
+        # one comes from the profile file, so resolving it here would make a
+        # global run fail on a namelist key it never reads.
+        rhostar, minor_r = _rescaling(params) if x_local else (None, None)
 
         backgrounds = {}
 
@@ -1024,11 +1086,8 @@ class Profiles(RunDiagnostic):
         x_local = params["general"].get("x_local", True)
         species = params["species"]
         units = params.get("units", {})
-        geom_p = params.get("geometry", {})
 
-        rhostar = geom_p.get("rhostar",
-                             units.get("rho_starref", 1.0 / 500))
-        minor_r = geom_p.get("minor_r", 1.0)
+        rhostar, minor_r = _rescaling(params)
 
         backgrounds = self.build_background(params, coords,
                                             equilibrium_profiles)
@@ -1039,7 +1098,20 @@ class Profiles(RunDiagnostic):
             dx_n = (x[1] - x[0]) * rhostar * minor_r if len(x) > 1 else 1.0
             x_label = r"$x / \rho_{\rm ref}$"
         else:
-            x = np.asarray(coords["x"])
+            # x/a, as in profile.pro:31 -- `xaxis = x0 + (-lx/2+i*dx)*rhostar`.
+            # `coords["x"]` is the same grid in rho_ref (230..270 where x/a is
+            # 0.46..0.54), so taking it put every global profile on an axis
+            # 1/rhostar too wide under an `x/a` label, and made dx_n that much
+            # too large -- which divided every computed gradient by rhostar, a
+            # factor of 500 on a typical run, while the background gradients
+            # read from the profile file kept their true magnitude.
+            axis = coords.get("x_o_a")
+            x = np.asarray([] if axis is None else axis, dtype=float)
+            if x.size == 0:
+                raise ValueError(
+                    "the radial axis x/a is missing from the coordinates; a "
+                    "global profile must not be drawn against x/rho_ref under "
+                    "an x/a label, nor differentiated with its spacing.")
             dx_n = (x[1] - x[0]) * minor_r if len(x) > 1 else 1.0
             x_label = r"$x / a$"
 
