@@ -332,10 +332,17 @@ class TestEndToEnd:
         with pytest.warns(RuntimeWarning, match="aliased"):
             Run(str(folder)).frequency().compute()
 
-    def test_refuses_a_non_3d_run(self, tmp_path):
-        from gene_fixture import make_xglobal_run
-        folder = make_xglobal_run(tmp_path / "xg")
-        with pytest.raises(Exception):
+    def test_refuses_a_flux_tube(self, tmp_path):
+        """
+        x_global is supported now; a flux tube still is not.
+
+        There x is spectral too, so the radial window this averages over -- and
+        the Jacobian weight it uses -- have no meaning, and a kx axis is not a
+        radius to restrict.
+        """
+        from gene_fixture import make_fluxtube_run
+        folder = make_fluxtube_run(tmp_path / "ft")
+        with pytest.raises(NotImplementedError, match="flux_tube"):
             Run(str(folder)).frequency()
 
     def test_a_single_snapshot_is_refused(self, tmp_path):
@@ -545,3 +552,93 @@ class TestRadialAverageIsWeighted:
         # a visibly different answer, so this is not a tautology.
         assert not np.allclose(whole, 0.5 * (inner + outer),
                                rtol=1e-3, atol=whole.max() * 1e-4)
+
+
+# ---------------------------------------------------------------------------
+# The spectral geometry
+# ---------------------------------------------------------------------------
+
+from gene_fixture import make_xglobal_run              # noqa: E402
+
+
+class TestXGlobal:
+    """
+    `Frequency` on an x-global run, which it used to refuse outright.
+
+    Nothing in the physics was GENE-3D-only: the difference is that GENE-3D
+    stores real y and must be transformed to ky, while a spectral run already
+    stores ky, and that its Jacobian is ``(nx, ny, nz)`` rather than
+    ``(nx, nz)``. Since this diagnostic never sums over ky -- every quantity it
+    reports is per-ky -- the one-sided ky axis needs no Hermitian weighting,
+    which is what made the extension a dispatch rather than a second
+    implementation.
+
+    It could not be tested before because no fixture wrote a spectral run with
+    field output; `gene_fixture.write_field_h5` now does.
+    """
+
+    OMEGA, KY_INDEX = 1.5, 2
+    NX, NKY, NZ = 8, 4, 4
+
+    @pytest.fixture
+    def run(self, tmp_path):
+        times = np.arange(128) * 0.5
+        folder = make_xglobal_run(
+            tmp_path / "xg", nx0=self.NX, nky0=self.NKY, nz0=self.NZ,
+            species=("ions",), field_times=times,
+            field_omega=self.OMEGA, field_ky=self.KY_INDEX)
+        return Run(str(folder))
+
+    def test_it_is_accepted(self, run):
+        assert run.geometry_kind == "x_global"
+        assert run.frequency(quantities=("phi",)) is not None
+
+    def test_the_jacobian_is_the_two_dimensional_one(self, run):
+        """Guards the dispatch: a (nx, nz) Jacobian has no y axis to average."""
+        assert np.ndim(run.geometry[0]["Jacobian"]) == 2
+
+    def test_the_mode_is_found_at_its_own_ky(self, run):
+        """
+        The signal was written into one ky and must come back in that one.
+
+        This is also what pins that the data is *not* transformed again: a
+        spurious y transform would redistribute it across the ky axis.
+        """
+        ds = run.frequency(quantities=("phi",)).dataset()
+        power = np.asarray(ds["phi_power"])
+        assert int(np.argmax(power.max(axis=1))) == self.KY_INDEX
+
+    def test_the_frequency_and_its_sign_are_recovered(self, run):
+        """
+        ``exp(-i omega t)`` lands at ``-omega``.
+
+        GENE defines omega as ``+Im[d ln phi/dt]``
+        (``convergence_monitoring.F90:196``), so for this wave
+        ``d ln phi/dt = -i omega`` and the peak sits at minus the input. See
+        `test_omega_convention.py`.
+        """
+        ds = run.frequency(quantities=("phi",)).dataset()
+        peak = float(np.asarray(ds["phi_peak"])[self.KY_INDEX, 0])
+        resolution = float(ds.attrs["omega_resolution"])
+        assert peak == pytest.approx(-self.OMEGA, abs=0.3 * resolution)
+
+    def test_the_radial_window_is_honoured(self, run):
+        """`xlim` is in x/a here exactly as it is for GENE-3D."""
+        x = np.asarray(run.coords[0]["x_o_a"])
+        lim = (float(x[2]), float(x[5]))
+        ds = run.frequency(quantities=("phi",), xlim=lim).dataset()
+        assert ds.attrs["nx_averaged"] == 4
+        assert ds.attrs["x_avg_range"][0] == pytest.approx(lim[0])
+        assert ds.attrs["x_avg_range"][1] == pytest.approx(lim[1])
+
+    def test_the_whole_domain_is_the_default(self, run):
+        ds = run.frequency(quantities=("phi",)).dataset()
+        assert ds.attrs["nx_averaged"] == self.NX
+
+    def test_it_plots(self, run):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        figs = run.frequency(quantities=("phi",)).plot()
+        assert len(figs) == 1
+        plt.close("all")

@@ -311,7 +311,7 @@ class Frequency(RunDiagnostic):
     """
 
     name = "frequency"
-    supported = ("xy_global",)
+    supported = ("xy_global", "x_global")
 
     def __init__(self, run, quantities=("phi",), species=None,
                  xlim=None, zlim=None, buffer_frac=0.0, window_frac=0.25,
@@ -346,8 +346,18 @@ class Frequency(RunDiagnostic):
         if key in self._cache:
             return self._cache[key]
 
-        coord, J = self.coord, self.geom["Jacobian"]
-        nx, ny, nz = J.shape
+        coord, J = self.coord, np.asarray(self.geom["Jacobian"], dtype=float)
+        # Dispatch on rank, as the other two-geometry diagnostics do: GENE-3D's
+        # Jacobian is (nx, ny, nz) and x_global's is (nx, nz). The y axis is the
+        # only difference between the two paths here -- GENE-3D stores real y
+        # and must be transformed to ky, x_global already stores ky -- and
+        # nothing in this diagnostic sums over ky, so the one-sided ky axis of a
+        # spectral run needs no Hermitian weighting.
+        spectral_y = J.ndim == 2
+        if spectral_y:
+            nx, nz = J.shape
+        else:
+            nx, _, nz = J.shape
         # params only when buffer_frac is None: radial_slice prefers the
         # declared buffers whenever it is handed params, and passing them
         # unconditionally would silently start trimming runs that this
@@ -359,8 +369,11 @@ class Frequency(RunDiagnostic):
         zsl = g3.index_window(coord["z"],
                               self.zlim if self.zlim is not None
                               else self._z_cut(coord["z"]), nz)
-        # Per-surface z weight, y-independent by construction (jacobian_yz).
-        weights = J.mean(axis=1)[xsl][:, zsl]            # (nx_sel, nz_sel)
+        # Per-surface z weight. For GENE-3D it is y-independent by construction
+        # (jacobian_yz), so the y average is the weight itself; x_global has no
+        # y axis to average over.
+        w_full = J if spectral_y else J.mean(axis=1)
+        weights = w_full[xsl][:, zsl]                    # (nx_sel, nz_sel)
 
         ky_full = np.asarray(coord["ky"], dtype=float)
         out, info = {}, {}
@@ -382,8 +395,10 @@ class Frequency(RunDiagnostic):
                 for n in names:
                     # Transform in y, then keep only the window: the FFT needs
                     # the whole binormal axis, the time series does not need
-                    # the whole box.
-                    hat = g3.to_ky(arrays[slots[n]])
+                    # the whole box. A spectral run already stores ky, so the
+                    # transform would be a round trip.
+                    raw = arrays[slots[n]]
+                    hat = raw if spectral_y else g3.to_ky(raw)
                     acc[n].append(hat[xsl][:, :, zsl])
             for n in names:
                 out[n] = np.asarray(acc[n])              # (nt, nx, nky, nz)

@@ -34,13 +34,19 @@ VSP_LABELS = ["G_es", "G_em", "Q_es", "Q_em", "<f_>"]
 
 
 def make_xglobal_run(tmp_path, ext=".dat", nx0=12, nky0=4, nz0=8,
-                     species=("ions", "electrons"), x0=0.5, lx=40.0):
+                     species=("ions", "electrons"), x0=0.5, lx=40.0,
+                     field_times=None, field_omega=None, field_ky=1):
     """
     Write an x-global run directory and return its folder.
 
     ``x_local=F`` with ``y_local=T`` is what makes `Params.geometry_kind()`
     report ``x_global``; the velocity-grid keys are needed because
     `Coordinates` builds the ``v_par``/``mu`` grids unconditionally.
+
+    *field_times* adds a `field<ext>.h5` (see :func:`write_field_h5`), which
+    nothing in the repo wrote before: every spectral-run field diagnostic was
+    checked by reading code instead, and that is how `Frequency` came to refuse
+    this geometry outright and `Profiles` to hand h5py a complex array.
     """
     folder = Path(tmp_path)
     folder.mkdir(parents=True, exist_ok=True)
@@ -105,7 +111,108 @@ def make_xglobal_run(tmp_path, ext=".dat", nx0=12, nky0=4, nz0=8,
         /
         """) + spec_blocks)
     write_nrg(folder, ext=ext, species=species)
+    write_global_geometry(folder, ext=ext, nx0=nx0, nz0=nz0, x0=x0, lx=lx)
+    if field_times is not None:
+        write_field_h5(folder, ext=ext, nx0=nx0, nky0=nky0, nz0=nz0,
+                       times=field_times, omega=field_omega, ky=field_ky)
     return folder
+
+
+def write_global_geometry(folder, geom_name="circular", ext=".dat",
+                          nx0=12, nz0=8, x0=0.5, lx=40.0, rhostar=0.002):
+    """
+    Write a global (``x_local = F``) geometry file in GENE's ASCII layout.
+
+    A namelist header closed by ``/``, then named ``nx0 * nz0`` blocks in
+    Fortran order -- what :func:`genetools.io.geometry._read_global` parses.
+
+    The arrays are smooth and **radially varying**, with a Jacobian that
+    changes across the box. A uniform Jacobian with ``C_xy = 1`` is what the
+    x-global *unit* fixtures used, and it is exactly what hid the two
+    `shearingrate` bugs: every flux-surface weight is then the same number and
+    a wrong normalisation cannot show.
+    """
+    import numpy as np
+
+    x_o_a = np.linspace(x0 - lx * rhostar / 2, x0 + lx * rhostar / 2, nx0)
+    z = np.linspace(-np.pi, np.pi, nz0, endpoint=False)
+    X, Z = np.meshgrid(x_o_a, z, indexing="ij")          # (nx0, nz0)
+
+    eps = 0.18 * X / x0
+    Bfield = 1.0 / (1.0 + eps * np.cos(Z))
+    jacobian = (1.0 + 0.3 * X) * (1.0 + 0.2 * np.cos(Z))
+    gxx = 1.0 + 0.1 * X + 0.0 * Z
+    gyy = (1.0 + 0.4 * X) * (1.0 + 0.1 * np.sin(Z))
+    gxy = 0.05 * np.sin(Z) + 0.0 * X
+    gxz = 0.01 * np.cos(Z) + 0.0 * X
+    gyz = 0.02 * np.sin(Z) + 0.0 * X
+    gzz = 1.0 + 0.0 * X + 0.0 * Z
+    dBdx = np.gradient(Bfield, x_o_a, axis=0)
+    dBdz = np.gradient(Bfield, z, axis=1)
+    dBdy = np.zeros_like(Bfield)
+    geo_R = 3.0 + eps * np.cos(Z)
+    geo_Z = eps * np.sin(Z)
+    C_xy = np.sqrt(Bfield ** 2 / (gxx * gyy - gxy ** 2))
+
+    arrays = [("gxx", gxx), ("gxy", gxy), ("gxz", gxz), ("gyy", gyy),
+              ("gyz", gyz), ("gzz", gzz), ("Bfield", Bfield),
+              ("dBdx", dBdx), ("dBdy", dBdy), ("dBdz", dBdz),
+              ("jacobian", jacobian), ("geo_R", geo_R), ("geo_Z", geo_Z),
+              ("C_xy", C_xy)]
+
+    out = [f"&parameters", f"gridpoints = {nz0}", f"q0 = 1.4", f"shat = 0.8",
+           f"Cy = 0.35", "/"]
+    for name, arr in arrays:
+        out.append(name)
+        flat = np.asarray(arr, dtype=float).reshape(-1, order="F")
+        out.extend("".join(f"{v:20.12E}" for v in flat[i:i + 4])
+                   for i in range(0, flat.size, 4))
+    path = folder / f"{geom_name}{ext}"
+    path.write_text("\n".join(out) + "\n")
+    return path
+
+
+def write_field_h5(folder, ext=".dat", nx0=12, nky0=4, nz0=8,
+                   times=(0.0, 1.0, 2.0), omega=None, ky=1, n_fields=1):
+    """
+    Write a GENE ``field<ext>.h5`` as *futils* lays it out.
+
+    ``/field/time`` plus ``/field/phi/%010d``, each snapshot stored
+    ``(nz0, nky0, nx0)`` -- the reverse of the Fortran ``(nx0, nky0, nz0)``
+    that `H5Reader` transposes back -- and complex, which is what regular GENE
+    writes and GENE-3D does not. **No fixture wrote one before this**, so every
+    diagnostic that reads a field on a spectral run was verified by reading
+    code; `Frequency` and `Profiles` both shipped broken on x_global because of
+    it.
+
+    With *omega* given, mode *ky* carries ``exp(-i omega t)`` at unit
+    amplitude and every other ky is small noise, so a frequency diagnostic has
+    a known answer to find. The sign is the physical convention: a wave
+    ``exp(i(k.x - omega t))`` at positive *omega*. Note what the package's own
+    convention then puts on the axis -- see `test_omega_convention.py`.
+    """
+    import numpy as np
+    import h5py
+
+    times = np.asarray(times, dtype=float)
+    rng = np.random.default_rng(3)
+    path = folder / f"field{ext}.h5"
+    with h5py.File(path, "w") as f:
+        grp = f.create_group("field")
+        grp.create_dataset("time", data=times)
+        for ifield in range(n_fields):
+            name = ["phi", "A_par", "B_par"][ifield]
+            sub = grp.create_group(name)
+            for it, t in enumerate(times):
+                arr = (0.01 * (rng.standard_normal((nx0, nky0, nz0))
+                               + 1j * rng.standard_normal((nx0, nky0, nz0))))
+                if omega is not None and ky < nky0:
+                    arr[:, ky, :] += np.exp(-1j * float(omega) * float(t))
+                # Fortran (nx, nky, nz) -> HDF5 (nz, nky, nx).
+                sub.create_dataset(f"{it:010d}",
+                                   data=arr.transpose(2, 1, 0).astype(
+                                       np.complex64))
+    return path
 
 
 def write_nrg(folder, ext=".dat", species=("ions", "electrons"),
