@@ -277,3 +277,138 @@ class TestProfilesBuildBackgroundLocal:
         coords = {"x": np.linspace(0, 1, 10)}
         with pytest.raises(ValueError, match="Equilibrium profiles"):
             Profiles.build_background(params, coords)
+
+
+# ---------------------------------------------------------------------------
+# The ky = 0 profile is real
+# ---------------------------------------------------------------------------
+
+def _spectral_moments(nx, nky, nz, x_local, seed=0):
+    """
+    Six moments as a spectral run stores them: complex ``(nx, nky, nz)``.
+
+    The ``ky = 0`` plane is what the real part is taken of, and what makes it
+    real differs between the two geometries -- which is the whole reason this
+    helper takes *x_local*:
+
+    * ``x_local``: axis 0 is **kx**, so the plane is the kx transform of a real
+      field and is Hermitian in kx. It becomes real only after the inverse
+      transform this function performs.
+    * ``x_global``: axis 0 is already **x**, so the plane *is* the y average of
+      a real field and is real as stored.
+
+    A plane that is Hermitian in kx is not real, so using the local form for
+    the global case asserts against noise rather than against the profile.
+    Every other ky is arbitrary; nothing reads it.
+    """
+    rng = np.random.default_rng(seed)
+    moments = []
+    for _ in range(6):
+        arr = (rng.standard_normal((nx, nky, nz))
+               + 1j * rng.standard_normal((nx, nky, nz))).astype(np.complex64)
+        real_x = rng.standard_normal((nx, nz))
+        arr[:, 0, :] = (np.fft.fft(real_x, axis=0) if x_local
+                        else real_x).astype(np.complex64)
+        moments.append(arr)
+    return moments
+
+
+class TestProfilesAreReal:
+    """
+    `_compute_fsa_profiles` must return real profiles for every geometry.
+
+    GENE stores ``ky >= 0`` because the real-space field is real, so the
+    ``ky = 0`` coefficient is that field's y average and is real up to
+    round-off. The flux tube took the real part on the way out of its inverse
+    transform; x_global took it nowhere, and carried complex arrays all the
+    way into the HDF5 cache.
+    """
+
+    NX, NKY, NZ = 6, 3, 4
+
+    def _J_norm(self, x_local):
+        return (np.ones((1, self.NZ)) / self.NZ if x_local
+                else np.ones((self.NX, self.NZ)) / self.NZ)
+
+    @pytest.mark.parametrize("x_local", [True, False])
+    def test_the_profiles_are_real(self, x_local):
+        moments = _spectral_moments(self.NX, self.NKY, self.NZ, x_local)
+        out = _compute_fsa_profiles(moments, x_local=x_local,
+                                    J_norm=self._J_norm(x_local), nx=self.NX)
+        for arr in out:
+            assert not np.iscomplexobj(arr)
+            assert arr.dtype == np.float64
+
+    def test_the_value_is_the_real_part(self):
+        """Taking the real part must not change the number it stood for."""
+        moments = _spectral_moments(self.NX, self.NKY, self.NZ, x_local=False)
+        J_norm = self._J_norm(False)
+        T, _, _ = _compute_fsa_profiles(moments, x_local=False,
+                                        J_norm=J_norm, nx=self.NX)
+        T_ky0 = moments[1][:, 0, :]
+        T_perp = moments[2][:, 0, :]
+        expected = np.sum(((1.0 / 3.0) * T_ky0 + (2.0 / 3.0) * T_perp)
+                          * J_norm, axis=1)
+        np.testing.assert_allclose(T, expected.real, rtol=1e-6)
+        assert np.max(np.abs(expected.imag)) < 1e-4 * np.max(np.abs(T))
+
+    def test_a_non_real_ky0_plane_warns(self):
+        """
+        The imaginary part is checked, not dropped.
+
+        If ky=0 is not the transform of a real field, the assumption behind
+        taking the real part is wrong and the profile is not trustworthy --
+        which is worth a warning rather than a silently halved number.
+        """
+        rng = np.random.default_rng(1)
+        moments = [(rng.standard_normal((self.NX, self.NKY, self.NZ))
+                    + 1j * rng.standard_normal((self.NX, self.NKY, self.NZ)))
+                   .astype(np.complex64) for _ in range(6)]
+        with pytest.warns(RuntimeWarning, match="imaginary part"):
+            _compute_fsa_profiles(moments, x_local=False,
+                                  J_norm=self._J_norm(False), nx=self.NX)
+
+    def test_a_genuine_ky0_plane_is_silent(self, recwarn):
+        _compute_fsa_profiles(
+            _spectral_moments(self.NX, self.NKY, self.NZ, x_local=False),
+            x_local=False, J_norm=self._J_norm(False), nx=self.NX)
+        assert not [w for w in recwarn if "imaginary part" in str(w.message)]
+
+
+class TestCacheAcceptsTheProfiles:
+    """
+    The round trip that actually broke: cache dataset <- computed profile.
+
+    `_append_to_open_file` writes into a float64 dataset. Handed a complex
+    array h5py raises ``Cannot return member number (operation not supported
+    for type class)`` from inside its type machinery -- a message that names
+    neither the quantity, the dtype, nor the diagnostic. Nothing caught it
+    because no fixture writes an x-global run with moment output.
+    """
+
+    NX, NKY, NZ = 6, 3, 4
+
+    def _write(self, tmp_path, profiles):
+        import h5py
+        path = tmp_path / "profiles.h5"
+        with h5py.File(path, "a") as hf:
+            Profiles._init_h5(hf, ["ions"], self.NX)
+            Profiles._append_to_open_file(
+                hf, ["ions"], {"ions": profiles}, 1.0)
+            return {k: hf[f"ions/{k}"][:, 0] for k in ("T", "n", "u")}
+
+    def test_an_x_global_profile_round_trips(self, tmp_path):
+        moments = _spectral_moments(self.NX, self.NKY, self.NZ, x_local=False)
+        T, n, u = _compute_fsa_profiles(
+            moments, x_local=False,
+            J_norm=np.ones((self.NX, self.NZ)) / self.NZ, nx=self.NX)
+        got = self._write(tmp_path, {"T": T, "n": n, "u": u})
+        np.testing.assert_allclose(got["T"], T)
+        np.testing.assert_allclose(got["n"], n)
+        np.testing.assert_allclose(got["u"], u)
+
+    def test_a_complex_profile_would_not(self, tmp_path):
+        """Guards the guard: states what the cache does with a complex array."""
+        bad = np.ones(self.NX, dtype=complex)
+        with pytest.raises(Exception):
+            self._write(tmp_path, {"T": bad, "n": bad, "u": bad})

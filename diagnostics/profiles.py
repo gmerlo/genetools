@@ -48,6 +48,8 @@ Example
 """
 
 import os
+import warnings
+
 import numpy as np
 import matplotlib.pyplot as plt
 import h5py
@@ -201,16 +203,51 @@ def _compute_fsa_profiles(moments: list, x_local: bool, J_norm: np.ndarray,
 
     if x_local:
         # IFFT from kx to x (no *nx normalization — matches MATLAB diag_profiles)
-        T_ky0  = np.fft.ifft(T_ky0, axis=0).real
-        dens   = np.fft.ifft(dens, axis=0).real
-        u_par  = np.fft.ifft(u_par, axis=0).real
+        T_ky0  = np.fft.ifft(T_ky0, axis=0)
+        dens   = np.fft.ifft(dens, axis=0)
+        u_par  = np.fft.ifft(u_par, axis=0)
 
-    # Flux-surface average: sum over z with Jacobian weight
-    T_fsa = np.sum(T_ky0 * J_norm, axis=1)
-    n_fsa = np.sum(dens  * J_norm, axis=1)
-    u_fsa = np.sum(u_par * J_norm, axis=1)
+    # Flux-surface average: sum over z with Jacobian weight.
+    T_fsa = _real_profile(np.sum(T_ky0 * J_norm, axis=1), "T")
+    n_fsa = _real_profile(np.sum(dens  * J_norm, axis=1), "n")
+    u_fsa = _real_profile(np.sum(u_par * J_norm, axis=1), "u_par")
 
     return T_fsa, n_fsa, u_fsa
+
+
+def _real_profile(profile: np.ndarray, what: str) -> np.ndarray:
+    """
+    The real part of a ``ky = 0`` profile, with a check that it is one.
+
+    GENE stores ``ky >= 0`` because the *real-space* field is real, so the
+    ``ky = 0`` coefficient is the y average of a real field and is real up to
+    round-off. Taking the real part is therefore the value, not a projection.
+
+    It is taken here, for **every** geometry. The flux tube took it on the way
+    out of the inverse transform, but ``x_global`` never took it at all: its
+    moments stay complex through the flux-surface average and into
+    `Profiles._append_to_open_file`, where writing a complex array into the
+    float64 cache dataset fails inside h5py with ``Cannot return member number
+    (operation not supported for type class)`` — a message that names neither
+    the quantity nor the dtype. No fixture writes an x-global run with moment
+    output, so nothing exercised that path.
+
+    The imaginary part is checked rather than dropped: if it is not round-off
+    the ky axis is not what this function assumes, and a silently halved or
+    rotated profile is worse than a warning.
+    """
+    out = np.ascontiguousarray(profile.real, dtype=np.float64)
+    if np.iscomplexobj(profile):
+        scale = float(np.max(np.abs(out))) if out.size else 0.0
+        leftover = float(np.max(np.abs(profile.imag))) if profile.size else 0.0
+        if scale > 0.0 and leftover > 1e-4 * scale:
+            warnings.warn(
+                f"profiles: the ky=0 {what} profile carries an imaginary part "
+                f"{leftover / scale:.2g} of its magnitude, where round-off is "
+                "expected. The ky axis is not the one-sided transform of a "
+                "real field that this assumes; the profile may be wrong.",
+                RuntimeWarning, stacklevel=3)
+    return out
 
 
 # ---------------------------------------------------------------------------
